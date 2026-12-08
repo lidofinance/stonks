@@ -13,7 +13,7 @@ const TREASURY = '0x3e40D73EB977Dc6a537aF587D48316feE66E9C8c' // Aragon Agent
 const STETH = '0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84'
 const ORACLE_ROUTER = ORACLE_ROUTER_ADDRESS
 // Receives allocations: the deployed BuybackExecutor
-const EXECUTOR = '' // TODO
+const EXECUTOR = '0x6c213ca5A10Cc26548C742229569B4AeD2A9C9B7'
 
 // USD limits are 1e18-scaled, sourced from the shared deploy plan in nest-parameters.ts.
 const DAILY_CAP_USD = ALLOCATOR_PARAMS.dailyCapUSD
@@ -23,7 +23,7 @@ const SURPLUS_SHARE_BP = ALLOCATOR_PARAMS.surplusShareBP
 const MIN_STETH_PRICE_USD = ALLOCATOR_PARAMS.minStEthPriceUSD
 const MIN_SPEND_PER_CALL_USD = ALLOCATOR_PARAMS.minSpendPerCallUSD
 
-const STAKING_REVENUE_SOURCE = '' // TODO
+const STAKING_REVENUE_SOURCE = '0x6220212a33a87Ed7Cc386B67eB2c393974F28C38'
 // Sources registered at deployment. NEST launches with StakingRevenueSource as the only source
 const REVENUE_SOURCES: string[] = [STAKING_REVENUE_SOURCE]
 
