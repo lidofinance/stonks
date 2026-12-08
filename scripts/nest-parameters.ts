@@ -26,7 +26,7 @@ export const CURVE_POOL_AND_TOKEN_ADDRESS = '0xD7f1dA0a28E39dd0dB70E6Acdc2B49846
 export const ALLOCATOR_PARAMS = {
   dailyCapUSD: parseEther('50000'), // $50,000
   yearlyCapUSD: parseEther('10000000'), // $10,000,000
-  reserveDailyRateUSD: parseEther('109589'), // $109,589/day, $40M/yr baseline
+  reserveDailyRateUSD: parseEther('94520'), // $94,520/day, $34.5M/yr baseline
   minStEthPriceUSD: 0n, // governance lever: 0 disables the stETH price floor
   minSpendPerCallUSD: parseEther('1000'), // $1,000 dust floor per allocation
   surplusShareBP: 5000n, // 50%
