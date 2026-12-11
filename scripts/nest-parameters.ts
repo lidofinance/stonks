@@ -50,3 +50,23 @@ export const STONKS_PARAMS = {
   maxImprovementInBasisPoints: 1000n, // 10.00%
   allowPartialFill: true,
 } as const
+
+/// Aragon Voting. Admin of ReportedRevenueSource.
+export const ARAGON_VOTING_ADDRESS = '0x2e59A20f205bB85a89C53f1936454680651E618e'
+
+/// Easy Track EVMScriptExecutor. Intended sole REPORTER_ROLE holder of ReportedRevenueSource.
+export const EASY_TRACK_EVM_SCRIPT_EXECUTOR_ADDRESS = '0xFE5986E06210aC1eCC1aDCafc0cc7f8D63B3F977'
+
+/// Revenue lines ReportedRevenueSource adds at deployment. `name` is encoded as the bytes32 line
+/// ID (max 31 bytes). USD values are 1e18-scaled. Zero values are unset.
+export const REPORTED_REVENUE_LINES: {
+  name: string
+  maxDailyRevenueUSD: bigint
+  initialPeriodStart: bigint
+}[] = [
+  {
+    name: 'LIDO_EARN',
+    maxDailyRevenueUSD: 0n, // TODO
+    initialPeriodStart: 0n, // TODO
+  },
+]
