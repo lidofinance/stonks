@@ -98,8 +98,12 @@ jobs:
       - name: Install Wake
         run: pip install -r requirements.txt
 
+      # Anvil >= 1.9.0 strips the path from `forkUrl` in `anvil_nodeInfo`; Wake calls that URL
+      # for the forked chain ID and gets a 404 from a keyed RPC endpoint.
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1.9.1
+        with:
+          version: v1.8.3
 
       - name: Check RPC_URL
         shell: bash
