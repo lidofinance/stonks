@@ -140,6 +140,7 @@ describe('ReportedRevenueSource', function () {
       it('should add no revenue line for an empty array', async function () {
         await expect(subject.deploymentTransaction()).to.not.emit(subject, 'RevenueLineAdded')
         expect(await lastReportedPeriodEnd(LINE)).to.equal(0n)
+        expect((await subject.getRevenueLines()).length).to.equal(0)
       })
 
       it('should add each revenue line with its ceiling and initial period start', async function () {
@@ -361,12 +362,23 @@ describe('ReportedRevenueSource', function () {
           .withArgs(start - 1n, start)
       })
 
-      it('should revert with PeriodEndInFuture when the end is past the block timestamp', async function () {
+      it('should revert with PeriodEndInFuture when the end is one second past the block timestamp', async function () {
         const start = await lastReportedPeriodEnd()
-        const end = BigInt(await time.latest()) + 100n
-        await expect(report(start, end, 0n))
+        const blockAt = start + ONE_DAY
+        await time.setNextBlockTimestamp(blockAt)
+        await expect(report(start, blockAt + 1n, 0n))
           .to.be.revertedWithCustomError(subject, 'PeriodEndInFuture')
-          .withArgs(end)
+          .withArgs(blockAt + 1n)
+      })
+
+      it('should accept an end equal to the block timestamp', async function () {
+        const start = await lastReportedPeriodEnd()
+        const end = start + ONE_DAY
+        await time.setNextBlockTimestamp(end)
+        await expect(report(start, end, 0n))
+          .to.emit(subject, 'RevenueReported')
+          .withArgs(LINE, start, end, 0n)
+        expect(await lastReportedPeriodEnd()).to.equal(end)
       })
     })
 
@@ -647,6 +659,18 @@ describe('ReportedRevenueSource', function () {
       expect(lineB.lastReportedPeriodEnd).to.equal(endB)
       expect(lineB.cumulativeRevenueUSD).to.equal(revenueB)
       expect(await subject.getCumulativeRevenueUSD()).to.equal(revenueA + revenueB)
+    })
+
+    it('should return every revenue line with its state in the order added from getRevenueLines', async function () {
+      const endA = startA + 3n * ONE_DAY
+      const revenueA = limitFor(ceilingA, endA - startA)
+      await report(startA, endA, revenueA, LINE)
+
+      const lines = await subject.getRevenueLines()
+      expect(lines.map((line) => [...line])).to.deep.equal([
+        [LINE, ceilingA, endA, revenueA],
+        [OTHER_LINE, ceilingB, startB, 0n],
+      ])
     })
 
     it('should apply a ceiling change to its revenue line alone', async function () {

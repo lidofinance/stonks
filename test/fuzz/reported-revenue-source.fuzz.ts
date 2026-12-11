@@ -9,8 +9,10 @@ import { ReportedRevenueSource } from '../../typechain-types'
 const ONE_DAY = 86400n
 const REPORTER_ROLE = ethers.id('Buybacks.ReportedRevenueSource.REPORTER_ROLE')
 const LINE = ethers.encodeBytes32String('LIDO_EARN')
+const OTHER_LINE = ethers.encodeBytes32String('OTHER_LINE')
+const LINES = [LINE, OTHER_LINE]
 
-const INITIAL_CEILING = ethers.parseEther('10000')
+const INITIAL_CEILINGS = [ethers.parseEther('10000'), ethers.parseEther('2500')]
 const MAX_CEILING = ethers.parseEther('100000')
 const MAX_WARP_SECONDS = 30 * 86400
 const MAX_INITIAL_AGE_SECONDS = 90 * 86400
@@ -26,13 +28,18 @@ const ceilingGenerator = fc.oneof(fc.constant(0n), fc.bigInt({ min: 0n, max: MAX
 // `amount` picks a revenue relative to the limit at report time; `endPct` places the period end
 // between the period start and now; `stale` reuses the period start before the current one.
 const operationGenerator = fc.oneof(
-  fc.record({ kind: fc.constant('setCeiling' as const), ceiling: ceilingGenerator }),
+  fc.record({
+    kind: fc.constant('setCeiling' as const),
+    line: fc.constantFrom(0, 1),
+    ceiling: ceilingGenerator,
+  }),
   fc.record({
     kind: fc.constant('warp' as const),
     seconds: fc.integer({ min: 1, max: MAX_WARP_SECONDS }),
   }),
   fc.record({
     kind: fc.constant('report' as const),
+    line: fc.constantFrom(0, 1),
     reporter: fc.constantFrom(0, 1),
     amount: fc.constantFrom('zero', 'within', 'exact', 'above'),
     seed: fc.bigInt({ min: 0n, max: 2n ** 128n }),
@@ -62,30 +69,38 @@ describe('ReportedRevenueSource - Fuzz Tests', () => {
 
   let suiteSnapshot: SnapshotRestorer
 
-  async function deploy(initialAge: bigint): Promise<bigint> {
+  async function deploy(initialAges: bigint[]): Promise<bigint[]> {
     const factory = await ethers.getContractFactory('ReportedRevenueSource')
     const addAt = BigInt(await time.latest()) + 1n
-    const initialPeriodStart = addAt - initialAge
+    const initialPeriodStarts = initialAges.map((age) => addAt - age)
     await time.setNextBlockTimestamp(addAt)
-    revenueSource = await factory.deploy(await admin.getAddress(), [
-      { lineId: LINE, maxDailyRevenueUSD: INITIAL_CEILING, initialPeriodStart },
-    ])
+    revenueSource = await factory.deploy(
+      await admin.getAddress(),
+      LINES.map((lineId, i) => ({
+        lineId,
+        maxDailyRevenueUSD: INITIAL_CEILINGS[i],
+        initialPeriodStart: initialPeriodStarts[i],
+      }))
+    )
     await revenueSource.waitForDeployment()
 
     for (const reporter of reporters) {
       await revenueSource.connect(admin).grantRole(REPORTER_ROLE, await reporter.getAddress())
     }
-    return initialPeriodStart
+    return initialPeriodStarts
   }
 
   async function readState() {
-    const line = await revenueSource.revenueLines(LINE)
-    return {
-      maxDaily: line.maxDailyRevenueUSD,
-      last: line.lastReportedPeriodEnd,
-      lineCumulative: line.cumulativeRevenueUSD,
-      cumulative: await revenueSource.getCumulativeRevenueUSD(),
+    const lines = []
+    for (const lineId of LINES) {
+      const line = await revenueSource.revenueLines(lineId)
+      lines.push({
+        maxDaily: line.maxDailyRevenueUSD,
+        last: line.lastReportedPeriodEnd,
+        cumulative: line.cumulativeRevenueUSD,
+      })
     }
+    return { lines, cumulative: await revenueSource.getCumulativeRevenueUSD() }
   }
 
   before(async () => {
@@ -100,38 +115,42 @@ describe('ReportedRevenueSource - Fuzz Tests', () => {
     await suiteSnapshot.restore()
   })
 
-  it('should restart the period on every ceiling change and bound reports by the ceiling across random sequences', async () => {
+  it('should match the per-line model and sum line cumulatives across random sequences', async () => {
     await fc.assert(
       fc.asyncProperty(
-        initialAgeGenerator,
-        fc.array(operationGenerator, { minLength: 1, maxLength: 12 }),
-        async (initialAge, ops) => {
+        fc.tuple(initialAgeGenerator, initialAgeGenerator),
+        fc.array(operationGenerator, { minLength: 1, maxLength: 20 }),
+        async (initialAges, ops) => {
           const snap = await takeSnapshot()
 
           // Restored even on failure, so shrinking replays from the pre-deployment state.
           try {
-            const model: Model = {
-              maxDaily: INITIAL_CEILING,
-              last: await deploy(initialAge),
+            const models: Model[] = (await deploy(initialAges)).map((last, i) => ({
+              maxDaily: INITIAL_CEILINGS[i],
+              last,
               previousStart: null,
               cumulative: 0n,
-            }
+            }))
             let previous = await readState()
 
             for (const op of ops) {
               let rejected = false
               if (op.kind === 'setCeiling') {
+                const model = models[op.line]
+                const lineId = LINES[op.line]
                 const changeAt = BigInt(await time.latest()) + 1n
                 await time.setNextBlockTimestamp(changeAt)
-                await expect(revenueSource.connect(admin).setMaxDailyRevenueUSD(LINE, op.ceiling))
+                await expect(revenueSource.connect(admin).setMaxDailyRevenueUSD(lineId, op.ceiling))
                   .to.emit(revenueSource, 'MaxDailyRevenueUSDSet')
-                  .withArgs(LINE, op.ceiling, changeAt)
+                  .withArgs(lineId, op.ceiling, changeAt)
                 model.maxDaily = op.ceiling
                 model.previousStart = model.last
                 model.last = changeAt
               } else if (op.kind === 'warp') {
                 await time.increase(op.seconds)
               } else {
+                const model = models[op.line]
+                const lineId = LINES[op.line]
                 const now = BigInt(await time.latest())
                 const elapsed = now - model.last
                 // Zero right after a ceiling change; the report's block is still a second later.
@@ -144,7 +163,7 @@ describe('ReportedRevenueSource - Fuzz Tests', () => {
 
                 const tx = revenueSource
                   .connect(reporters[op.reporter])
-                  .reportRevenue(LINE, start, end, amount)
+                  .reportRevenue(lineId, start, end, amount)
                 rejected = useStale || amount > limit
                 if (useStale) {
                   await expect(tx)
@@ -157,7 +176,7 @@ describe('ReportedRevenueSource - Fuzz Tests', () => {
                 } else {
                   await expect(tx)
                     .to.emit(revenueSource, 'RevenueReported')
-                    .withArgs(LINE, model.last, end, amount)
+                    .withArgs(lineId, model.last, end, amount)
                   model.previousStart = model.last
                   model.last = end
                   model.cumulative += amount
@@ -166,12 +185,24 @@ describe('ReportedRevenueSource - Fuzz Tests', () => {
 
               const current = await readState()
               if (rejected) expect(current).to.deep.equal(previous)
-              expect(current.maxDaily).to.equal(model.maxDaily)
-              expect(current.last).to.equal(model.last)
-              expect(current.cumulative).to.equal(model.cumulative)
-              expect(current.lineCumulative).to.equal(model.cumulative)
+              for (let i = 0; i < LINES.length; i++) {
+                expect(current.lines[i].maxDaily).to.equal(models[i].maxDaily)
+                expect(current.lines[i].last).to.equal(models[i].last)
+                expect(current.lines[i].cumulative).to.equal(models[i].cumulative)
+                expect(current.lines[i].cumulative).to.be.gte(previous.lines[i].cumulative)
+                expect(current.lines[i].last).to.be.gte(previous.lines[i].last)
+              }
+              expect(current.cumulative).to.equal(models[0].cumulative + models[1].cumulative)
               expect(current.cumulative).to.be.gte(previous.cumulative)
-              expect(current.last).to.be.gte(previous.last)
+              const view = await revenueSource.getRevenueLines()
+              expect(view.map((line) => line.lineId)).to.deep.equal(LINES)
+              expect(
+                view.map((line) => ({
+                  maxDaily: line.maxDailyRevenueUSD,
+                  last: line.lastReportedPeriodEnd,
+                  cumulative: line.cumulativeRevenueUSD,
+                }))
+              ).to.deep.equal(current.lines)
               previous = current
             }
           } finally {
@@ -179,7 +210,7 @@ describe('ReportedRevenueSource - Fuzz Tests', () => {
           }
         }
       ),
-      { numRuns: 25 }
+      { numRuns: 100 }
     )
   })
 })
