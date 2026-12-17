@@ -14,7 +14,7 @@ import { getTestOracleRouter, resetTestOracleRouter } from '../../utils/test-ora
 
 const ONE_DAY = 86400n
 const REPORTER_ROLE = ethers.id('Buybacks.ReportedRevenueSource.REPORTER_ROLE')
-const CEILING = ethers.parseEther('10000')
+const ALLOWANCE = ethers.parseEther('1000000')
 const LINE = ethers.encodeBytes32String('LIDO_EARN')
 
 // BuybackAllocator config — large caps and no reserve, so the budget moves only with revenue.
@@ -59,10 +59,12 @@ describe('ReportedRevenueSource — fork (real BuybackAllocator)', function () {
   async function deploySource(initialPeriodStart: bigint) {
     const factory = await ethers.getContractFactory('ReportedRevenueSource')
     const source = await factory.deploy(await admin.getAddress(), [
-      { lineId: LINE, maxDailyRevenueUSD: CEILING, initialPeriodStart },
+      { lineId: LINE, initialPeriodStart },
     ])
     await source.waitForDeployment()
     await source.connect(admin).grantRole(REPORTER_ROLE, await reporter.getAddress())
+    const expiresAt = BigInt(await time.latest()) + 365n * ONE_DAY
+    await source.connect(admin).setRevenueAllowance(LINE, ALLOWANCE, expiresAt)
     return source
   }
 
@@ -159,7 +161,7 @@ describe('ReportedRevenueSource — fork (real BuybackAllocator)', function () {
       await allocator.addRevenueSource(await revenueSource.getAddress())
       expect(await allocator.lastTotalRevenueUSD()).to.equal(0n)
 
-      const retroactive = 20n * CEILING
+      const retroactive = ethers.parseEther('200000')
       await revenueSource.connect(reporter).reportRevenue(LINE, start, end, retroactive)
       await allocator.allocate()
 

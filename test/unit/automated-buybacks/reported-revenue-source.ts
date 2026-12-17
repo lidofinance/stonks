@@ -10,7 +10,8 @@ const ONE_DAY = 86400n
 
 const REPORTER_ROLE = ethers.id('Buybacks.ReportedRevenueSource.REPORTER_ROLE')
 
-const CEILING = ethers.parseEther('10000') // $10k per day
+const ALLOWANCE = ethers.parseEther('100000') // $100k
+const ALLOWANCE_DURATION = 365n * ONE_DAY
 
 const LINE = ethers.encodeBytes32String('LIDO_EARN')
 const OTHER_LINE = ethers.encodeBytes32String('OTHER_LINE')
@@ -18,10 +19,6 @@ const OTHER_LINE = ethers.encodeBytes32String('OTHER_LINE')
 const IERC165_ID = '0x01ffc9a7'
 const IACCESS_CONTROL_ID = '0x7965db0b'
 const IACCESS_CONTROL_ENUMERABLE_ID = '0x5a05180f'
-
-function limitFor(dailyCeiling: bigint, duration: bigint): bigint {
-  return (dailyCeiling * duration) / ONE_DAY
-}
 
 describe('ReportedRevenueSource', function () {
   let factory: ReportedRevenueSource__factory
@@ -46,20 +43,28 @@ describe('ReportedRevenueSource', function () {
   }
 
   // Without `initialPeriodStart` the first period starts at the latest block timestamp.
-  async function addRevenueLine(
-    lineId: string = LINE,
-    ceiling: bigint = CEILING,
-    initialPeriodStart?: bigint
-  ) {
+  async function addRevenueLine(lineId: string = LINE, initialPeriodStart?: bigint) {
     return subject
       .connect(admin)
-      .addRevenueLine(lineId, ceiling, initialPeriodStart ?? BigInt(await time.latest()))
+      .addRevenueLine(lineId, initialPeriodStart ?? BigInt(await time.latest()))
   }
 
-  async function deployWithReporter(ceiling: bigint = CEILING, initialPeriodStart?: bigint) {
+  // Without `expiresAt` the allowance lasts a year from the latest block timestamp.
+  async function setAllowance(
+    allowance: bigint = ALLOWANCE,
+    expiresAt?: bigint,
+    lineId: string = LINE
+  ): Promise<bigint> {
+    const deadline = expiresAt ?? BigInt(await time.latest()) + ALLOWANCE_DURATION
+    await subject.connect(admin).setRevenueAllowance(lineId, allowance, deadline)
+    return deadline
+  }
+
+  async function deployWithReporter(initialPeriodStart?: bigint) {
     subject = await deploySubject()
-    await addRevenueLine(LINE, ceiling, initialPeriodStart)
+    await addRevenueLine(LINE, initialPeriodStart)
     await subject.connect(admin).grantRole(REPORTER_ROLE, await reporter.getAddress())
+    await setAllowance()
     return subject
   }
 
@@ -74,14 +79,6 @@ describe('ReportedRevenueSource', function () {
 
   async function lastReportedPeriodEnd(lineId: string = LINE) {
     return (await subject.revenueLines(lineId)).lastReportedPeriodEnd
-  }
-
-  // Sets the revenue line's ceiling in the next second and returns that block's timestamp.
-  async function setCeiling(ceiling: bigint, lineId: string = LINE): Promise<bigint> {
-    const changeAt = BigInt(await time.latest()) + 1n
-    await time.setNextBlockTimestamp(changeAt)
-    await subject.connect(admin).setMaxDailyRevenueUSD(lineId, ceiling)
-    return changeAt
   }
 
   // Moves time to `days` after the revenue line's last report and returns the period it closes.
@@ -143,40 +140,52 @@ describe('ReportedRevenueSource', function () {
         expect((await subject.getRevenueLines()).length).to.equal(0)
       })
 
-      it('should add each revenue line with its ceiling and initial period start', async function () {
+      it('should add each revenue line with its initial period start and no allowance', async function () {
         const now = BigInt(await time.latest())
         const startA = now - 10n * ONE_DAY
         const startB = now - 4n * ONE_DAY
         subject = await deploySubject(undefined, [
-          { lineId: LINE, maxDailyRevenueUSD: CEILING, initialPeriodStart: startA },
-          { lineId: OTHER_LINE, maxDailyRevenueUSD: CEILING * 3n, initialPeriodStart: startB },
+          { lineId: LINE, initialPeriodStart: startA },
+          { lineId: OTHER_LINE, initialPeriodStart: startB },
         ])
 
         await expect(subject.deploymentTransaction())
           .to.emit(subject, 'RevenueLineAdded')
-          .withArgs(LINE, CEILING, startA)
+          .withArgs(LINE, startA)
           .and.to.emit(subject, 'RevenueLineAdded')
-          .withArgs(OTHER_LINE, CEILING * 3n, startB)
+          .withArgs(OTHER_LINE, startB)
 
         const lineA = await subject.revenueLines(LINE)
-        expect(lineA.maxDailyRevenueUSD).to.equal(CEILING)
+        expect(lineA.allowanceUSD).to.equal(0n)
+        expect(lineA.allowanceExpiresAt).to.equal(0n)
         expect(lineA.lastReportedPeriodEnd).to.equal(startA)
         expect(lineA.cumulativeRevenueUSD).to.equal(0n)
 
         const lineB = await subject.revenueLines(OTHER_LINE)
-        expect(lineB.maxDailyRevenueUSD).to.equal(CEILING * 3n)
+        expect(lineB.allowanceUSD).to.equal(0n)
+        expect(lineB.allowanceExpiresAt).to.equal(0n)
         expect(lineB.lastReportedPeriodEnd).to.equal(startB)
         expect(lineB.cumulativeRevenueUSD).to.equal(0n)
 
         expect(await subject.getCumulativeRevenueUSD()).to.equal(0n)
       })
 
+      it('should revert with InvalidRevenueLineId when a line ID is zero', async function () {
+        const start = BigInt(await time.latest())
+        await expect(
+          deploySubject(undefined, [
+            { lineId: LINE, initialPeriodStart: start },
+            { lineId: ethers.ZeroHash, initialPeriodStart: start },
+          ])
+        ).to.be.revertedWithCustomError(factory, 'InvalidRevenueLineId')
+      })
+
       it('should revert with RevenueLineAlreadyExists for a duplicate line ID', async function () {
         const start = BigInt(await time.latest())
         await expect(
           deploySubject(undefined, [
-            { lineId: LINE, maxDailyRevenueUSD: CEILING, initialPeriodStart: start },
-            { lineId: LINE, maxDailyRevenueUSD: CEILING * 2n, initialPeriodStart: start },
+            { lineId: LINE, initialPeriodStart: start },
+            { lineId: LINE, initialPeriodStart: start - ONE_DAY },
           ])
         )
           .to.be.revertedWithCustomError(factory, 'RevenueLineAlreadyExists')
@@ -187,8 +196,8 @@ describe('ReportedRevenueSource', function () {
         const start = BigInt(await time.latest())
         await expect(
           deploySubject(undefined, [
-            { lineId: LINE, maxDailyRevenueUSD: CEILING, initialPeriodStart: start },
-            { lineId: OTHER_LINE, maxDailyRevenueUSD: CEILING, initialPeriodStart: 0n },
+            { lineId: LINE, initialPeriodStart: start },
+            { lineId: OTHER_LINE, initialPeriodStart: 0n },
           ])
         )
           .to.be.revertedWithCustomError(factory, 'InvalidInitialPeriodStart')
@@ -197,11 +206,7 @@ describe('ReportedRevenueSource', function () {
 
       it('should revert with InvalidInitialPeriodStart when a start is in the future', async function () {
         const future = BigInt(await time.latest()) + ONE_DAY
-        await expect(
-          deploySubject(undefined, [
-            { lineId: LINE, maxDailyRevenueUSD: CEILING, initialPeriodStart: future },
-          ])
-        )
+        await expect(deploySubject(undefined, [{ lineId: LINE, initialPeriodStart: future }]))
           .to.be.revertedWithCustomError(factory, 'InvalidInitialPeriodStart')
           .withArgs(future)
       })
@@ -224,72 +229,99 @@ describe('ReportedRevenueSource', function () {
     describe('authorization:', function () {
       it('should revert when called by a stranger', async function () {
         const start = BigInt(await time.latest())
-        await expect(
-          subject.connect(stranger).addRevenueLine(LINE, CEILING, start)
-        ).to.be.revertedWith(missingRoleMessage(await stranger.getAddress(), DEFAULT_ADMIN_ROLE))
+        await expect(subject.connect(stranger).addRevenueLine(LINE, start)).to.be.revertedWith(
+          missingRoleMessage(await stranger.getAddress(), DEFAULT_ADMIN_ROLE)
+        )
       })
 
       it('should revert when called by the reporter', async function () {
         const start = BigInt(await time.latest())
-        await expect(
-          subject.connect(reporter).addRevenueLine(LINE, CEILING, start)
-        ).to.be.revertedWith(missingRoleMessage(await reporter.getAddress(), DEFAULT_ADMIN_ROLE))
+        await expect(subject.connect(reporter).addRevenueLine(LINE, start)).to.be.revertedWith(
+          missingRoleMessage(await reporter.getAddress(), DEFAULT_ADMIN_ROLE)
+        )
       })
     })
 
-    it('should set maxDailyRevenueUSD to the initial ceiling', async function () {
-      await addRevenueLine()
+    it('should add the revenue line with no allowance and a zero cumulative', async function () {
+      const start = BigInt(await time.latest())
+      await addRevenueLine(LINE, start)
       const line = await subject.revenueLines(LINE)
-      expect(line.maxDailyRevenueUSD).to.equal(CEILING)
+      expect(line.lineId).to.equal(LINE)
+      expect(line.allowanceUSD).to.equal(0n)
+      expect(line.allowanceExpiresAt).to.equal(0n)
+      expect(line.lastReportedPeriodEnd).to.equal(start)
       expect(line.cumulativeRevenueUSD).to.equal(0n)
     })
 
+    it('should revert with InvalidRevenueLineId for a zero line ID', async function () {
+      await expect(addRevenueLine(ethers.ZeroHash)).to.be.revertedWithCustomError(
+        subject,
+        'InvalidRevenueLineId'
+      )
+    })
+
+    it('should check the line ID before the initial period start', async function () {
+      await expect(addRevenueLine(ethers.ZeroHash, 0n)).to.be.revertedWithCustomError(
+        subject,
+        'InvalidRevenueLineId'
+      )
+    })
+
     it('should revert with InvalidInitialPeriodStart when the start is zero', async function () {
-      await expect(addRevenueLine(LINE, CEILING, 0n))
+      await expect(addRevenueLine(LINE, 0n))
         .to.be.revertedWithCustomError(subject, 'InvalidInitialPeriodStart')
         .withArgs(0n)
     })
 
     it('should revert with InvalidInitialPeriodStart when the start is in the future', async function () {
       const future = BigInt(await time.latest()) + ONE_DAY
-      await expect(addRevenueLine(LINE, CEILING, future))
+      await expect(addRevenueLine(LINE, future))
         .to.be.revertedWithCustomError(subject, 'InvalidInitialPeriodStart')
         .withArgs(future)
+    })
+
+    it('should check the initial period start before the line existence', async function () {
+      await addRevenueLine()
+      await expect(addRevenueLine(LINE, 0n))
+        .to.be.revertedWithCustomError(subject, 'InvalidInitialPeriodStart')
+        .withArgs(0n)
     })
 
     it('should accept a start equal to the block timestamp', async function () {
       const addAt = BigInt(await time.latest()) + 10n
       await time.setNextBlockTimestamp(addAt)
-      await addRevenueLine(LINE, CEILING, addAt)
+      await addRevenueLine(LINE, addAt)
       expect(await lastReportedPeriodEnd()).to.equal(addAt)
     })
 
     it('should start the first period at initialPeriodStart', async function () {
       const start = BigInt(await time.latest()) - 30n * ONE_DAY
-      await addRevenueLine(LINE, CEILING, start)
+      await addRevenueLine(LINE, start)
       expect(await lastReportedPeriodEnd()).to.equal(start)
     })
 
-    it('should emit RevenueLineAdded with the ceiling and the initial period start', async function () {
+    it('should emit RevenueLineAdded with the initial period start', async function () {
       const start = BigInt(await time.latest()) - ONE_DAY
-      await expect(addRevenueLine(LINE, CEILING, start))
+      await expect(addRevenueLine(LINE, start))
         .to.emit(subject, 'RevenueLineAdded')
-        .withArgs(LINE, CEILING, start)
+        .withArgs(LINE, start)
     })
 
     it('should revert with RevenueLineAlreadyExists and keep the revenue line when added twice', async function () {
       const start = BigInt(await time.latest()) - 10n * ONE_DAY
-      await addRevenueLine(LINE, CEILING, start)
-      await report(start, start + ONE_DAY, CEILING)
+      await addRevenueLine(LINE, start)
+      const expiresAt = await setAllowance()
+      await report(start, start + ONE_DAY, ALLOWANCE / 2n)
 
-      await expect(addRevenueLine(LINE, CEILING * 2n))
+      await expect(addRevenueLine(LINE, start - ONE_DAY))
         .to.be.revertedWithCustomError(subject, 'RevenueLineAlreadyExists')
         .withArgs(LINE)
 
       const line = await subject.revenueLines(LINE)
-      expect(line.maxDailyRevenueUSD).to.equal(CEILING)
+      expect(line.allowanceUSD).to.equal(ALLOWANCE / 2n)
+      expect(line.allowanceExpiresAt).to.equal(expiresAt)
       expect(line.lastReportedPeriodEnd).to.equal(start + ONE_DAY)
-      expect(line.cumulativeRevenueUSD).to.equal(CEILING)
+      expect(line.cumulativeRevenueUSD).to.equal(ALLOWANCE / 2n)
     })
   })
 
@@ -331,6 +363,16 @@ describe('ReportedRevenueSource', function () {
           .to.be.revertedWithCustomError(subject, 'UnknownRevenueLine')
           .withArgs(OTHER_LINE)
       })
+
+      it('should check the period before the revenue line', async function () {
+        const [start, end] = await warpPeriod(1n)
+        await expect(report(start, start, 0n, OTHER_LINE))
+          .to.be.revertedWithCustomError(subject, 'PeriodEndNotAfterPeriodStart')
+          .withArgs(start, start)
+        await expect(report(start, end + ONE_DAY, 0n, OTHER_LINE))
+          .to.be.revertedWithCustomError(subject, 'PeriodEndInFuture')
+          .withArgs(end + ONE_DAY)
+      })
     })
 
     describe('period checks:', function () {
@@ -362,6 +404,13 @@ describe('ReportedRevenueSource', function () {
           .withArgs(start - 1n, start)
       })
 
+      it('should check the period end before the period start', async function () {
+        const [start] = await warpPeriod(1n)
+        await expect(report(start + 1n, start + 1n, 0n))
+          .to.be.revertedWithCustomError(subject, 'PeriodEndNotAfterPeriodStart')
+          .withArgs(start + 1n, start + 1n)
+      })
+
       it('should revert with PeriodEndInFuture when the end is one second past the block timestamp', async function () {
         const start = await lastReportedPeriodEnd()
         const blockAt = start + ONE_DAY
@@ -380,43 +429,121 @@ describe('ReportedRevenueSource', function () {
           .withArgs(LINE, start, end, 0n)
         expect(await lastReportedPeriodEnd()).to.equal(end)
       })
+
+      it('should check the period start before the allowance', async function () {
+        const [start, end] = await warpPeriod(1n)
+        await setAllowance(0n)
+        await expect(report(start + 1n, end, 0n))
+          .to.be.revertedWithCustomError(subject, 'PeriodStartMismatch')
+          .withArgs(start + 1n, start)
+      })
     })
 
-    describe('limit:', function () {
-      it('should accept revenue exactly at maxDaily × duration / 1 day', async function () {
-        // One second past a day, so the limit rounds down.
-        const start = await lastReportedPeriodEnd()
-        const end = start + ONE_DAY + 1n
-        await time.increaseTo(end)
-        const limit = limitFor(CEILING, ONE_DAY + 1n)
+    describe('allowance checks:', function () {
+      it('should revert with NoAllowance before any allowance is granted', async function () {
+        subject = await deploySubject()
+        await addRevenueLine()
+        await subject.connect(admin).grantRole(REPORTER_ROLE, await reporter.getAddress())
+        const [start, end] = await warpPeriod(1n)
 
-        await expect(report(start, end, limit))
+        await expect(report(start, end, 0n))
+          .to.be.revertedWithCustomError(subject, 'NoAllowance')
+          .withArgs(LINE)
+      })
+
+      it('should revert with AllowanceExpired one second past the deadline', async function () {
+        const [start, end] = await warpPeriod(1n)
+        const expiresAt = end + 10n
+        await setAllowance(ALLOWANCE, expiresAt)
+        await time.setNextBlockTimestamp(expiresAt + 1n)
+
+        await expect(report(start, end, 0n))
+          .to.be.revertedWithCustomError(subject, 'AllowanceExpired')
+          .withArgs(expiresAt)
+      })
+
+      it('should accept a report landing at the deadline', async function () {
+        const [start, end] = await warpPeriod(1n)
+        const expiresAt = end + 10n
+        await setAllowance(ALLOWANCE, expiresAt)
+        await time.setNextBlockTimestamp(expiresAt)
+
+        await expect(report(start, end, ALLOWANCE))
           .to.emit(subject, 'RevenueReported')
-          .withArgs(LINE, start, end, limit)
-        expect(await subject.getCumulativeRevenueUSD()).to.equal(limit)
+          .withArgs(LINE, start, end, ALLOWANCE)
       })
 
-      it('should revert with RevenueExceedsLimit one wei above the limit', async function () {
-        const start = await lastReportedPeriodEnd()
-        const end = start + ONE_DAY + 1n
-        await time.increaseTo(end)
-        const limit = limitFor(CEILING, ONE_DAY + 1n)
+      it('should check the deadline before the allowance', async function () {
+        const [start, end] = await warpPeriod(1n)
+        const expiresAt = end + 10n
+        await setAllowance(ALLOWANCE, expiresAt)
+        await time.setNextBlockTimestamp(expiresAt + 1n)
 
-        await expect(report(start, end, limit + 1n))
-          .to.be.revertedWithCustomError(subject, 'RevenueExceedsLimit')
-          .withArgs(limit + 1n, limit)
+        await expect(report(start, end, ALLOWANCE + 1n))
+          .to.be.revertedWithCustomError(subject, 'AllowanceExpired')
+          .withArgs(expiresAt)
       })
 
-      it('should bound a period shorter than a day pro rata', async function () {
-        const start = await lastReportedPeriodEnd()
-        const end = start + 3600n
-        await time.increaseTo(end)
-        const limit = limitFor(CEILING, 3600n)
+      it('should revert with RevenueExceedsAllowance one wei above the allowance', async function () {
+        const [start, end] = await warpPeriod(1n)
 
-        await expect(report(start, end, limit + 1n))
-          .to.be.revertedWithCustomError(subject, 'RevenueExceedsLimit')
-          .withArgs(limit + 1n, limit)
-        await expect(report(start, end, limit)).to.not.be.reverted
+        await expect(report(start, end, ALLOWANCE + 1n))
+          .to.be.revertedWithCustomError(subject, 'RevenueExceedsAllowance')
+          .withArgs(ALLOWANCE + 1n, ALLOWANCE)
+      })
+
+      it('should accept revenue exactly at the allowance and leave none', async function () {
+        const [start, end] = await warpPeriod(1n)
+
+        await expect(report(start, end, ALLOWANCE))
+          .to.emit(subject, 'RevenueReported')
+          .withArgs(LINE, start, end, ALLOWANCE)
+        expect((await subject.revenueLines(LINE)).allowanceUSD).to.equal(0n)
+        expect(await subject.getCumulativeRevenueUSD()).to.equal(ALLOWANCE)
+      })
+
+      it('should subtract each report from the allowance', async function () {
+        const first = ethers.parseEther('30000')
+        const second = ethers.parseEther('50000')
+
+        const [start1, end1] = await warpPeriod(1n)
+        await report(start1, end1, first)
+        expect((await subject.revenueLines(LINE)).allowanceUSD).to.equal(ALLOWANCE - first)
+
+        const [start2, end2] = await warpPeriod(1n)
+        await report(start2, end2, second)
+        expect((await subject.revenueLines(LINE)).allowanceUSD).to.equal(ALLOWANCE - first - second)
+
+        const [start3, end3] = await warpPeriod(1n)
+        await expect(report(start3, end3, ALLOWANCE - first - second + 1n))
+          .to.be.revertedWithCustomError(subject, 'RevenueExceedsAllowance')
+          .withArgs(ALLOWANCE - first - second + 1n, ALLOWANCE - first - second)
+      })
+
+      it('should accept only zero reports under a zero allowance', async function () {
+        await setAllowance(0n)
+        const [start, end] = await warpPeriod(1n)
+
+        await expect(report(start, end, 1n))
+          .to.be.revertedWithCustomError(subject, 'RevenueExceedsAllowance')
+          .withArgs(1n, 0n)
+        await expect(report(start, end, 0n))
+          .to.emit(subject, 'RevenueReported')
+          .withArgs(LINE, start, end, 0n)
+      })
+
+      it('should bound a report by the allowance regardless of the period length', async function () {
+        // The chain is already past the cursor, so a one-second period ends in the past.
+        const start = await lastReportedPeriodEnd()
+        const end = start + 1n
+        await time.increase(1)
+
+        await expect(report(start, end, ALLOWANCE + 1n))
+          .to.be.revertedWithCustomError(subject, 'RevenueExceedsAllowance')
+          .withArgs(ALLOWANCE + 1n, ALLOWANCE)
+        await expect(report(start, end, ALLOWANCE))
+          .to.emit(subject, 'RevenueReported')
+          .withArgs(LINE, start, end, ALLOWANCE)
       })
     })
 
@@ -427,33 +554,21 @@ describe('ReportedRevenueSource', function () {
       beforeEach(async function () {
         end = BigInt(await time.latest())
         start = end - 30n * ONE_DAY
-        subject = await deployWithReporter(CEILING, start)
+        subject = await deployWithReporter(start)
       })
 
-      it('should accept a first report from the past start exactly at the add-time ceiling × duration', async function () {
-        const limit = limitFor(CEILING, end - start)
-
-        await expect(report(start, end, limit))
+      it('should accept a first report from the past start up to the allowance', async function () {
+        await expect(report(start, end, ALLOWANCE))
           .to.emit(subject, 'RevenueReported')
-          .withArgs(LINE, start, end, limit)
-        expect(await subject.getCumulativeRevenueUSD()).to.equal(limit)
+          .withArgs(LINE, start, end, ALLOWANCE)
+        expect(await subject.getCumulativeRevenueUSD()).to.equal(ALLOWANCE)
+        expect(await lastReportedPeriodEnd()).to.equal(end)
       })
 
-      it('should revert with RevenueExceedsLimit one wei above the add-time ceiling × duration', async function () {
-        const limit = limitFor(CEILING, end - start)
-
-        await expect(report(start, end, limit + 1n))
-          .to.be.revertedWithCustomError(subject, 'RevenueExceedsLimit')
-          .withArgs(limit + 1n, limit)
-      })
-
-      it('should forfeit the retroactive period on a ceiling change before the first report', async function () {
-        const changeAt = await setCeiling(CEILING * 2n)
-
-        await expect(report(start, end, 0n))
-          .to.be.revertedWithCustomError(subject, 'PeriodStartMismatch')
-          .withArgs(start, changeAt)
-        expect(await lastReportedPeriodEnd()).to.equal(changeAt)
+      it('should revert with RevenueExceedsAllowance one wei above the allowance', async function () {
+        await expect(report(start, end, ALLOWANCE + 1n))
+          .to.be.revertedWithCustomError(subject, 'RevenueExceedsAllowance')
+          .withArgs(ALLOWANCE + 1n, ALLOWANCE)
       })
     })
 
@@ -468,6 +583,7 @@ describe('ReportedRevenueSource', function () {
           .withArgs(0n, 0n)
 
         expect(await lastReportedPeriodEnd()).to.equal(end)
+        expect((await subject.revenueLines(LINE)).allowanceUSD).to.equal(ALLOWANCE)
         expect(await subject.getCumulativeRevenueUSD()).to.equal(0n)
       })
 
@@ -513,7 +629,7 @@ describe('ReportedRevenueSource', function () {
     })
   })
 
-  describe('#setMaxDailyRevenueUSD', function () {
+  describe('#setRevenueAllowance', function () {
     let snapshot: SnapshotRestorer
 
     beforeEach(async function () {
@@ -527,90 +643,161 @@ describe('ReportedRevenueSource', function () {
 
     describe('authorization:', function () {
       it('should revert when called by a stranger', async function () {
+        const expiresAt = BigInt(await time.latest()) + ALLOWANCE_DURATION
         await expect(
-          subject.connect(stranger).setMaxDailyRevenueUSD(LINE, CEILING * 2n)
+          subject.connect(stranger).setRevenueAllowance(LINE, ALLOWANCE, expiresAt)
         ).to.be.revertedWith(missingRoleMessage(await stranger.getAddress(), DEFAULT_ADMIN_ROLE))
       })
 
       it('should revert when called by the reporter', async function () {
+        const expiresAt = BigInt(await time.latest()) + ALLOWANCE_DURATION
         await expect(
-          subject.connect(reporter).setMaxDailyRevenueUSD(LINE, CEILING * 2n)
+          subject.connect(reporter).setRevenueAllowance(LINE, ALLOWANCE, expiresAt)
         ).to.be.revertedWith(missingRoleMessage(await reporter.getAddress(), DEFAULT_ADMIN_ROLE))
       })
 
-      it('should let the admin set the ceiling', async function () {
-        await subject.connect(admin).setMaxDailyRevenueUSD(LINE, CEILING * 2n)
-        expect((await subject.revenueLines(LINE)).maxDailyRevenueUSD).to.equal(CEILING * 2n)
+      it('should let the admin set the allowance', async function () {
+        await setAllowance(ALLOWANCE * 2n)
+        expect((await subject.revenueLines(LINE)).allowanceUSD).to.equal(ALLOWANCE * 2n)
+      })
+    })
+
+    describe('deadline checks:', function () {
+      it('should revert with InvalidAllowanceExpiresAt when the deadline equals the block timestamp', async function () {
+        const grantAt = BigInt(await time.latest()) + 1n
+        await time.setNextBlockTimestamp(grantAt)
+        await expect(subject.connect(admin).setRevenueAllowance(LINE, ALLOWANCE, grantAt))
+          .to.be.revertedWithCustomError(subject, 'InvalidAllowanceExpiresAt')
+          .withArgs(grantAt)
+      })
+
+      it('should revert with InvalidAllowanceExpiresAt when the deadline is in the past', async function () {
+        const past = BigInt(await time.latest()) - ONE_DAY
+        await expect(subject.connect(admin).setRevenueAllowance(LINE, ALLOWANCE, past))
+          .to.be.revertedWithCustomError(subject, 'InvalidAllowanceExpiresAt')
+          .withArgs(past)
+      })
+
+      it('should revert with InvalidAllowanceExpiresAt when the deadline is zero', async function () {
+        await expect(subject.connect(admin).setRevenueAllowance(LINE, ALLOWANCE, 0n))
+          .to.be.revertedWithCustomError(subject, 'InvalidAllowanceExpiresAt')
+          .withArgs(0n)
+      })
+
+      it('should accept a deadline one second after the block timestamp', async function () {
+        const grantAt = BigInt(await time.latest()) + 1n
+        await time.setNextBlockTimestamp(grantAt)
+        await expect(subject.connect(admin).setRevenueAllowance(LINE, ALLOWANCE, grantAt + 1n))
+          .to.emit(subject, 'RevenueAllowanceSet')
+          .withArgs(LINE, ALLOWANCE, grantAt + 1n)
+        expect((await subject.revenueLines(LINE)).allowanceExpiresAt).to.equal(grantAt + 1n)
+      })
+
+      it('should check the deadline before the revenue line', async function () {
+        await expect(subject.connect(admin).setRevenueAllowance(OTHER_LINE, ALLOWANCE, 0n))
+          .to.be.revertedWithCustomError(subject, 'InvalidAllowanceExpiresAt')
+          .withArgs(0n)
       })
     })
 
     it('should revert with UnknownRevenueLine for a revenue line that was not added', async function () {
-      await expect(subject.connect(admin).setMaxDailyRevenueUSD(OTHER_LINE, CEILING))
+      const expiresAt = BigInt(await time.latest()) + ALLOWANCE_DURATION
+      await expect(subject.connect(admin).setRevenueAllowance(OTHER_LINE, ALLOWANCE, expiresAt))
         .to.be.revertedWithCustomError(subject, 'UnknownRevenueLine')
         .withArgs(OTHER_LINE)
     })
 
-    for (const [kind, newCeiling] of [
-      ['raise', CEILING * 2n],
-      ['cut', CEILING / 2n],
-    ] as const) {
-      describe(`${kind}:`, function () {
-        it('should restart the period at the change and emit MaxDailyRevenueUSDSet with it', async function () {
-          await warpPeriod(10n)
-          const changeAt = BigInt(await time.latest()) + 1n
-          await time.setNextBlockTimestamp(changeAt)
+    it('should set the allowance and the deadline and keep the cursor and the cumulative', async function () {
+      const [start, end] = await warpPeriod(1n)
+      await report(start, end, ALLOWANCE / 4n)
 
-          await expect(subject.connect(admin).setMaxDailyRevenueUSD(LINE, newCeiling))
-            .to.emit(subject, 'MaxDailyRevenueUSDSet')
-            .withArgs(LINE, newCeiling, changeAt)
-          const line = await subject.revenueLines(LINE)
-          expect(line.maxDailyRevenueUSD).to.equal(newCeiling)
-          expect(line.lastReportedPeriodEnd).to.equal(changeAt)
-          expect(line.cumulativeRevenueUSD).to.equal(0n)
-        })
+      const expiresAt = end + 30n * ONE_DAY
+      await setAllowance(ALLOWANCE * 2n, expiresAt)
 
-        it('should revert a report from the previous cursor with PeriodStartMismatch', async function () {
-          const [start, end] = await warpPeriod(10n)
-          const changeAt = await setCeiling(newCeiling)
+      const line = await subject.revenueLines(LINE)
+      expect(line.allowanceUSD).to.equal(ALLOWANCE * 2n)
+      expect(line.allowanceExpiresAt).to.equal(expiresAt)
+      expect(line.lastReportedPeriodEnd).to.equal(end)
+      expect(line.cumulativeRevenueUSD).to.equal(ALLOWANCE / 4n)
+      expect(await subject.getCumulativeRevenueUSD()).to.equal(ALLOWANCE / 4n)
+    })
 
-          await expect(report(start, end, 0n))
-            .to.be.revertedWithCustomError(subject, 'PeriodStartMismatch')
-            .withArgs(start, changeAt)
-        })
+    it('should emit RevenueAllowanceSet with the allowance and the deadline', async function () {
+      const expiresAt = BigInt(await time.latest()) + 30n * ONE_DAY
+      await expect(subject.connect(admin).setRevenueAllowance(LINE, ALLOWANCE * 2n, expiresAt))
+        .to.emit(subject, 'RevenueAllowanceSet')
+        .withArgs(LINE, ALLOWANCE * 2n, expiresAt)
+    })
 
-        it('should bound a report from the new cursor by the new ceiling', async function () {
-          await warpPeriod(10n)
-          const changeAt = await setCeiling(newCeiling)
+    it('should replace what remains of the previous allowance', async function () {
+      const [start, end] = await warpPeriod(1n)
+      await report(start, end, ALLOWANCE / 4n)
+      await setAllowance(ALLOWANCE / 2n)
 
-          const [start, end] = await warpPeriod(3n)
-          expect(start).to.equal(changeAt)
-          const limit = limitFor(newCeiling, end - start)
-          await expect(report(start, end, limit + 1n))
-            .to.be.revertedWithCustomError(subject, 'RevenueExceedsLimit')
-            .withArgs(limit + 1n, limit)
-          await expect(report(start, end, limit))
-            .to.emit(subject, 'RevenueReported')
-            .withArgs(LINE, start, end, limit)
-        })
-      })
-    }
+      const [start2, end2] = await warpPeriod(1n)
+      await expect(report(start2, end2, ALLOWANCE / 2n + 1n))
+        .to.be.revertedWithCustomError(subject, 'RevenueExceedsAllowance')
+        .withArgs(ALLOWANCE / 2n + 1n, ALLOWANCE / 2n)
+      await expect(report(start2, end2, ALLOWANCE / 2n))
+        .to.emit(subject, 'RevenueReported')
+        .withArgs(LINE, start2, end2, ALLOWANCE / 2n)
+      expect((await subject.revenueLines(LINE)).allowanceUSD).to.equal(0n)
+    })
 
-    describe('zero ceiling:', function () {
-      it('should allow only zero reports', async function () {
-        await setCeiling(0n)
+    it('should let a pending report book up to the raised allowance', async function () {
+      const [start, end] = await warpPeriod(10n)
+      await setAllowance(ALLOWANCE * 2n)
 
-        const [start1, end1] = await warpPeriod(5n)
-        await expect(report(start1, end1, 1n))
-          .to.be.revertedWithCustomError(subject, 'RevenueExceedsLimit')
-          .withArgs(1n, 0n)
-        await expect(report(start1, end1, 0n)).to.not.be.reverted
+      await expect(report(start, end, ALLOWANCE * 2n))
+        .to.emit(subject, 'RevenueReported')
+        .withArgs(LINE, start, end, ALLOWANCE * 2n)
+    })
 
-        const [start2, end2] = await warpPeriod(5n)
-        await expect(report(start2, end2, 1n))
-          .to.be.revertedWithCustomError(subject, 'RevenueExceedsLimit')
-          .withArgs(1n, 0n)
-        expect(await subject.getCumulativeRevenueUSD()).to.equal(0n)
-      })
+    it('should revert a pending report above the cut allowance', async function () {
+      // An Easy Track motion created before the cut enacts after it.
+      const [start, end] = await warpPeriod(10n)
+      await setAllowance(ALLOWANCE / 2n)
+
+      await expect(report(start, end, ALLOWANCE))
+        .to.be.revertedWithCustomError(subject, 'RevenueExceedsAllowance')
+        .withArgs(ALLOWANCE, ALLOWANCE / 2n)
+    })
+
+    it('should extend the deadline of a report pending past the old one', async function () {
+      const [start, end] = await warpPeriod(1n)
+      const oldDeadline = end + 10n
+      await setAllowance(ALLOWANCE, oldDeadline)
+      await setAllowance(ALLOWANCE, oldDeadline + ONE_DAY)
+      await time.setNextBlockTimestamp(oldDeadline + 1n)
+
+      await expect(report(start, end, ALLOWANCE))
+        .to.emit(subject, 'RevenueReported')
+        .withArgs(LINE, start, end, ALLOWANCE)
+    })
+
+    it('should stop revenue reports with a zero allowance', async function () {
+      const [start, end] = await warpPeriod(1n)
+      await report(start, end, ALLOWANCE / 2n)
+      await setAllowance(0n)
+
+      const [start2, end2] = await warpPeriod(1n)
+      await expect(report(start2, end2, 1n))
+        .to.be.revertedWithCustomError(subject, 'RevenueExceedsAllowance')
+        .withArgs(1n, 0n)
+      await expect(report(start2, end2, 0n))
+        .to.emit(subject, 'RevenueReported')
+        .withArgs(LINE, start2, end2, 0n)
+      expect(await subject.getCumulativeRevenueUSD()).to.equal(ALLOWANCE / 2n)
+    })
+
+    it('should restart a stopped line with a new grant', async function () {
+      const [start, end] = await warpPeriod(1n)
+      await setAllowance(0n)
+      await setAllowance(ALLOWANCE)
+
+      await expect(report(start, end, ALLOWANCE))
+        .to.emit(subject, 'RevenueReported')
+        .withArgs(LINE, start, end, ALLOWANCE)
     })
   })
 
@@ -618,25 +805,31 @@ describe('ReportedRevenueSource', function () {
     let snapshot: SnapshotRestorer
     let startA: bigint
     let startB: bigint
-    const ceilingA = CEILING
-    const ceilingB = CEILING * 3n
+    let expiresAtA: bigint
+    let expiresAtB: bigint
+    const allowanceA = ALLOWANCE
+    const allowanceB = ALLOWANCE * 3n
 
     beforeEach(async function () {
       snapshot = await takeSnapshot()
       const now = BigInt(await time.latest())
       startA = now - 10n * ONE_DAY
       startB = now - 4n * ONE_DAY
-      subject = await deployWithReporter(ceilingA, startA)
-      await addRevenueLine(OTHER_LINE, ceilingB, startB)
+      expiresAtA = now + 30n * ONE_DAY
+      expiresAtB = now + 60n * ONE_DAY
+      subject = await deployWithReporter(startA)
+      await setAllowance(allowanceA, expiresAtA, LINE)
+      await addRevenueLine(OTHER_LINE, startB)
+      await setAllowance(allowanceB, expiresAtB, OTHER_LINE)
     })
 
     afterEach(async function () {
       await snapshot.restore()
     })
 
-    it('should keep cursors, ceilings and cumulatives per revenue line and sum the cumulative', async function () {
+    it('should keep cursors, allowances and cumulatives per revenue line and sum the cumulative', async function () {
       const endA = startA + 3n * ONE_DAY
-      const revenueA = limitFor(ceilingA, endA - startA)
+      const revenueA = allowanceA / 2n
       await report(startA, endA, revenueA, LINE)
 
       expect(await lastReportedPeriodEnd(OTHER_LINE)).to.equal(startB)
@@ -645,7 +838,7 @@ describe('ReportedRevenueSource', function () {
         .withArgs(endA, startB)
 
       const endB = BigInt(await time.latest())
-      const revenueB = limitFor(ceilingB, endB - startB)
+      const revenueB = allowanceB
       await expect(report(startB, endB, revenueB, OTHER_LINE))
         .to.emit(subject, 'RevenueReported')
         .withArgs(OTHER_LINE, startB, endB, revenueB)
@@ -654,8 +847,10 @@ describe('ReportedRevenueSource', function () {
 
       const lineA = await subject.revenueLines(LINE)
       const lineB = await subject.revenueLines(OTHER_LINE)
+      expect(lineA.allowanceUSD).to.equal(allowanceA - revenueA)
       expect(lineA.lastReportedPeriodEnd).to.equal(endA)
       expect(lineA.cumulativeRevenueUSD).to.equal(revenueA)
+      expect(lineB.allowanceUSD).to.equal(0n)
       expect(lineB.lastReportedPeriodEnd).to.equal(endB)
       expect(lineB.cumulativeRevenueUSD).to.equal(revenueB)
       expect(await subject.getCumulativeRevenueUSD()).to.equal(revenueA + revenueB)
@@ -663,26 +858,43 @@ describe('ReportedRevenueSource', function () {
 
     it('should return every revenue line with its state in the order added from getRevenueLines', async function () {
       const endA = startA + 3n * ONE_DAY
-      const revenueA = limitFor(ceilingA, endA - startA)
+      const revenueA = allowanceA / 2n
       await report(startA, endA, revenueA, LINE)
 
       const lines = await subject.getRevenueLines()
       expect(lines.map((line) => [...line])).to.deep.equal([
-        [LINE, ceilingA, endA, revenueA],
-        [OTHER_LINE, ceilingB, startB, 0n],
+        [LINE, allowanceA - revenueA, expiresAtA, endA, revenueA],
+        [OTHER_LINE, allowanceB, expiresAtB, startB, 0n],
       ])
     })
 
-    it('should apply a ceiling change to its revenue line alone', async function () {
-      const changeAt = await setCeiling(0n, LINE)
+    it('should apply an allowance change to its revenue line alone', async function () {
+      await setAllowance(0n, expiresAtA + ONE_DAY, LINE)
 
-      expect(await lastReportedPeriodEnd(LINE)).to.equal(changeAt)
+      const lineA = await subject.revenueLines(LINE)
+      expect(lineA.allowanceUSD).to.equal(0n)
+      expect(lineA.allowanceExpiresAt).to.equal(expiresAtA + ONE_DAY)
+      expect(lineA.lastReportedPeriodEnd).to.equal(startA)
+
       const lineB = await subject.revenueLines(OTHER_LINE)
-      expect(lineB.maxDailyRevenueUSD).to.equal(ceilingB)
+      expect(lineB.allowanceUSD).to.equal(allowanceB)
+      expect(lineB.allowanceExpiresAt).to.equal(expiresAtB)
       expect(lineB.lastReportedPeriodEnd).to.equal(startB)
 
-      const limitB = limitFor(ceilingB, changeAt - startB)
-      await expect(report(startB, changeAt, limitB, OTHER_LINE)).to.not.be.reverted
+      const endB = BigInt(await time.latest())
+      await expect(report(startB, endB, allowanceB, OTHER_LINE))
+        .to.emit(subject, 'RevenueReported')
+        .withArgs(OTHER_LINE, startB, endB, allowanceB)
+    })
+
+    it('should subtract a report from its revenue line alone', async function () {
+      const endB = BigInt(await time.latest())
+      await report(startB, endB, allowanceB / 3n, OTHER_LINE)
+
+      expect((await subject.revenueLines(LINE)).allowanceUSD).to.equal(allowanceA)
+      expect((await subject.revenueLines(OTHER_LINE)).allowanceUSD).to.equal(
+        allowanceB - allowanceB / 3n
+      )
     })
   })
 

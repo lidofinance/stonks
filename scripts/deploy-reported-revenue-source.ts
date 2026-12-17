@@ -8,21 +8,19 @@ import { ReportedRevenueSource__factory } from '../typechain-types'
 import { ARAGON_VOTING_ADDRESS, REPORTED_REVENUE_LINES } from './nest-parameters'
 
 const ADMIN = ARAGON_VOTING_ADDRESS
+const NOW = BigInt(Math.floor(Date.now() / 1000))
 
 assert(ethers.isAddress(ADMIN), 'ADMIN is not a valid address')
-REPORTED_REVENUE_LINES.forEach(({ name, maxDailyRevenueUSD, initialPeriodStart }) => {
-  assert(maxDailyRevenueUSD > 0n, `${name} max daily revenue is not set`)
+REPORTED_REVENUE_LINES.forEach(({ name, initialPeriodStart }) => {
   assert(initialPeriodStart > 0n, `${name} initial period start is not set`)
+  assert(initialPeriodStart <= NOW, `${name} initial period start is in the future`)
 })
 
 // encodeBytes32String throws on a name over 31 bytes.
-const INITIAL_REVENUE_LINES = REPORTED_REVENUE_LINES.map(
-  ({ name, maxDailyRevenueUSD, initialPeriodStart }) => ({
-    lineId: ethers.encodeBytes32String(name),
-    maxDailyRevenueUSD,
-    initialPeriodStart,
-  })
-)
+const INITIAL_REVENUE_LINES = REPORTED_REVENUE_LINES.map(({ name, initialPeriodStart }) => ({
+  lineId: ethers.encodeBytes32String(name),
+  initialPeriodStart,
+}))
 
 async function main() {
   // prettier-ignore
@@ -34,12 +32,12 @@ async function main() {
 
   console.log(`Deployment parameters:`)
   console.log(`  * ${fmt.name('Admin')} address: ${fmt.value(ADMIN)}`)
-  for (const { name, maxDailyRevenueUSD, initialPeriodStart } of REPORTED_REVENUE_LINES) {
+  for (const { name, initialPeriodStart } of REPORTED_REVENUE_LINES) {
     console.log(`  * ${fmt.name(name)} revenue line:`)
-    console.log(`    max daily revenue: ${fmt.value(ethers.formatEther(maxDailyRevenueUSD))} USD`)
     const startDate = new Date(Number(initialPeriodStart) * 1000).toISOString()
     console.log(`    initial period start: ${fmt.value(initialPeriodStart)} (${startDate})`)
   }
+  console.log(`  Lines report nothing until the admin grants an allowance.`)
   console.log()
 
   await confirmOrAbort('Proceed?')

@@ -10,6 +10,10 @@ import {
 // Fill this from the deployment under review before running. An empty address skips the suite.
 const REPORTED_REVENUE_SOURCE_ADDRESS: string = ''
 
+// Set to true once the vote granting REPORTER_ROLE and the allowances has enacted and before
+// the first report.
+const REPORTER_ROLE_GRANTED: boolean = false
+
 const REPORTER_ROLE = ethers.id('Buybacks.ReportedRevenueSource.REPORTER_ROLE')
 
 const getRevenueSource = () =>
@@ -27,21 +31,26 @@ describe('ReportedRevenueSource: acceptance', function () {
     )
   })
 
-  it('should grant REPORTER_ROLE to nobody or to the Easy Track EVMScriptExecutor alone', async function () {
-    if (REPORTED_REVENUE_SOURCE_ADDRESS === '') this.skip()
+  it('should grant REPORTER_ROLE to nobody before the vote', async function () {
+    if (REPORTED_REVENUE_SOURCE_ADDRESS === '' || REPORTER_ROLE_GRANTED) this.skip()
 
     const revenueSource = await getRevenueSource()
 
-    const reporterCount = await revenueSource.getRoleMemberCount(REPORTER_ROLE)
-    expect(reporterCount).to.be.lte(1n)
-    if (reporterCount === 1n) {
-      expect(await revenueSource.getRoleMember(REPORTER_ROLE, 0n)).to.hexEqual(
-        EASY_TRACK_EVM_SCRIPT_EXECUTOR_ADDRESS
-      )
-    }
+    expect(await revenueSource.getRoleMemberCount(REPORTER_ROLE)).to.equal(0n)
   })
 
-  it('should hold a zero cumulative before the registering vote', async function () {
+  it('should grant REPORTER_ROLE to the Easy Track EVMScriptExecutor alone after the vote', async function () {
+    if (REPORTED_REVENUE_SOURCE_ADDRESS === '' || !REPORTER_ROLE_GRANTED) this.skip()
+
+    const revenueSource = await getRevenueSource()
+
+    expect(await revenueSource.getRoleMemberCount(REPORTER_ROLE)).to.equal(1n)
+    expect(await revenueSource.getRoleMember(REPORTER_ROLE, 0n)).to.hexEqual(
+      EASY_TRACK_EVM_SCRIPT_EXECUTOR_ADDRESS
+    )
+  })
+
+  it('should hold a zero cumulative before the first report', async function () {
     if (REPORTED_REVENUE_SOURCE_ADDRESS === '') this.skip()
 
     const revenueSource = await getRevenueSource()
@@ -61,16 +70,25 @@ describe('ReportedRevenueSource: acceptance', function () {
     })
   })
 
-  for (const { name, maxDailyRevenueUSD, initialPeriodStart } of REPORTED_REVENUE_LINES) {
-    it(`should hold the ${name} revenue line with its ceiling, initial period start and a zero cumulative`, async function () {
+  for (const { name, initialPeriodStart } of REPORTED_REVENUE_LINES) {
+    it(`should hold the ${name} revenue line with its initial period start and a zero cumulative`, async function () {
       if (REPORTED_REVENUE_SOURCE_ADDRESS === '') this.skip()
 
       const revenueSource = await getRevenueSource()
       const line = await revenueSource.revenueLines(ethers.encodeBytes32String(name))
 
-      expect(line.maxDailyRevenueUSD).to.equal(maxDailyRevenueUSD)
       expect(line.lastReportedPeriodEnd).to.equal(initialPeriodStart)
       expect(line.cumulativeRevenueUSD).to.equal(0n)
+    })
+
+    it(`should hold no allowance for the ${name} revenue line before the vote`, async function () {
+      if (REPORTED_REVENUE_SOURCE_ADDRESS === '' || REPORTER_ROLE_GRANTED) this.skip()
+
+      const revenueSource = await getRevenueSource()
+      const line = await revenueSource.revenueLines(ethers.encodeBytes32String(name))
+
+      expect(line.allowanceUSD).to.equal(0n)
+      expect(line.allowanceExpiresAt).to.equal(0n)
     })
   }
 })
